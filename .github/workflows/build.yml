@@ -29,6 +29,7 @@ jobs:
           sudo apt-get install -y \
             build-essential \
             perl \
+            python3 \
             lua5.4 \
             make \
             curl \
@@ -96,17 +97,13 @@ jobs:
 
           version="3.5.10"
           archive="openssl-${version}.tar.gz"
-          base="https://github.com/openssl/openssl/releases/download/openssl-${version}"
+          url="https://github.com/openssl/openssl/releases/download/openssl-${version}/${archive}"
 
           curl --fail --location --retry 5 --retry-all-errors \
-            "$base/$archive" --output "$archive"
+            "$url" --output "$archive"
 
-          curl --fail --location --retry 5 --retry-all-errors \
-            "$base/$archive.sha256" --output "$archive.sha256"
-
-          hash="$(grep -Eo '[[:xdigit:]]{64}' "$archive.sha256" | head -n 1)"
-          test -n "$hash"
-          printf '%s  %s\n' "$hash" "$archive" | sha256sum --check
+          echo "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  ${archive}" \
+            | sha256sum --check
 
           tar -xzf "$archive"
 
@@ -121,13 +118,13 @@ jobs:
           ./Configure mingw64 \
             no-shared \
             no-tests \
-            no-asm \
             no-apps \
+            no-asm \
             --prefix="$OPENSSL_PREFIX" \
             --openssldir="$OPENSSL_PREFIX/ssl" \
             --libdir=lib
 
-          make -j2 build_libs
+          make -j"$(nproc)" build_libs
           make install_dev
 
           test -f "$OPENSSL_PREFIX/include/openssl/ssl.h"
@@ -136,7 +133,7 @@ jobs:
 
           echo "OPENSSL_PREFIX=$OPENSSL_PREFIX" >> "$GITHUB_ENV"
 
-      - name: Build LuaSec 1.3.2
+      - name: Fetch and patch LuaSec 1.3.2
         shell: bash
         run: |
           set -euxo pipefail
@@ -144,11 +141,55 @@ jobs:
           git clone --depth 1 --branch v1.3.2 \
             https://github.com/lunarmodules/luasec.git luasec-src
 
+          python3 - <<'PY'
+          from pathlib import Path
+
+          options_h = Path("luasec-src/src/options.h")
+          text = options_h.read_text()
+
+          assert text.count('#include "compat.h"') == 1
+          assert text.count("unsigned long code;") == 1
+
+          text = text.replace(
+              '#include "compat.h"',
+              '#include <stdint.h>\n\n#include "compat.h"',
+              1,
+          )
+          text = text.replace(
+              "unsigned long code;",
+              "uint64_t code;",
+              1,
+          )
+          options_h.write_text(text)
+
+          context_c = Path("luasec-src/src/context.c")
+          text = context_c.read_text()
+
+          assert text.count(
+              "static int set_option_flag(const char *opt, unsigned long *flag)"
+          ) == 1
+          assert text.count("unsigned long flag = 0L;") == 1
+
+          text = text.replace(
+              "static int set_option_flag(const char *opt, unsigned long *flag)",
+              "static int set_option_flag(const char *opt, uint64_t *flag)",
+              1,
+          )
+          text = text.replace(
+              "unsigned long flag = 0L;",
+              "uint64_t flag = 0;",
+              1,
+          )
+          context_c.write_text(text)
+          PY
+
           compiler="$LLVM_MINGW_BIN/x86_64-w64-mingw32-clang"
 
           test -x "$compiler"
           test -f "$LUA55_LIB"
+          test -f "$LUA55_DLL"
           test -f "$OPENSSL_PREFIX/lib/libssl.a"
+          test -f "$OPENSSL_PREFIX/lib/libcrypto.a"
 
           lua5.4 luasec-src/src/options.lua \
             -g "$OPENSSL_PREFIX/include/openssl/ssl.h" \
@@ -156,17 +197,19 @@ jobs:
 
           test -s "$RUNNER_TEMP/options.c"
 
-          package="$GITHUB_WORKSPACE/package"
+      - name: Compile LuaSec 1.3.2
+        shell: bash
+        run: |
+          set -euxo pipefail
 
-          mkdir -p \
-            "$package/lib/lua/5.5" \
-            "$package/share/lua/5.5/ssl"
+          compiler="$LLVM_MINGW_BIN/x86_64-w64-mingw32-clang"
+          dll="$RUNNER_TEMP/ssl.dll"
 
           "$compiler" \
             -O2 \
             -shared \
             -Wl,--no-undefined \
-            -o "$package/lib/lua/5.5/ssl.dll" \
+            -o "$dll" \
             -I"$LUA55_INCLUDE" \
             -I"$OPENSSL_PREFIX/include" \
             -I"luasec-src/src" \
@@ -178,7 +221,6 @@ jobs:
             -DLSEC_EXPORTS \
             -DWITH_LUASOCKET \
             -DLUASOCKET_DEBUG \
-            -DLUASEC_INET_NTOP \
             -DWINVER=0x0601 \
             -D_WIN32_WINNT=0x0601 \
             -DNTDDI_VERSION=0x06010000 \
@@ -202,26 +244,15 @@ jobs:
             -ladvapi32 \
             -lbcrypt
 
-          cp luasec-src/src/ssl.lua \
-            "$package/share/lua/5.5/ssl.lua"
-
-          cp luasec-src/src/https.lua \
-            "$package/share/lua/5.5/ssl/https.lua"
-
-          cp luasec-src/LICENSE "$package/LICENSE-LuaSec.txt"
-          cp openssl-3.5.10/LICENSE.txt "$package/LICENSE-OpenSSL.txt"
-
-          cat > "$package/README-INSTALL.txt" <<'EOF'
-          LuaSec 1.3.2 for LuaBinaries 5.5.0 Win64 DLLw6 (MSVCRT).
-          OpenSSL 3.5.10 statically linked.
-          Requires LuaSocket 3.x. No separate OpenSSL DLLs required.
-          EOF
-
-          dll="$package/lib/lua/5.5/ssl.dll"
-
+          test -s "$dll"
           file "$dll"
 
-          "$LLVM_MINGW_BIN/llvm-objdump" -p "$dll" \
+      - name: Verify DLL exports and dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          "$LLVM_MINGW_BIN/llvm-objdump" -p "$RUNNER_TEMP/ssl.dll" \
             > "$RUNNER_TEMP/ssl-pe.txt"
 
           for symbol in \
@@ -240,6 +271,38 @@ jobs:
             echo "Unexpected OpenSSL DLL dependency"
             exit 1
           fi
+
+      - name: Package LuaSec
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          package="$GITHUB_WORKSPACE/package"
+          dll="$RUNNER_TEMP/ssl.dll"
+
+          mkdir -p \
+            "$package/lib/lua/5.5/ssl" \
+            "$package/share/lua/5.5/ssl"
+
+          cp "$dll" "$package/lib/lua/5.5/ssl/core.dll"
+          cp "$dll" "$package/lib/lua/5.5/ssl/context.dll"
+          cp "$dll" "$package/lib/lua/5.5/ssl/x509.dll"
+          cp "$dll" "$package/lib/lua/5.5/ssl/config.dll"
+
+          cp luasec-src/src/ssl.lua \
+            "$package/share/lua/5.5/ssl.lua"
+
+          cp luasec-src/src/https.lua \
+            "$package/share/lua/5.5/ssl/https.lua"
+
+          cp luasec-src/LICENSE "$package/LICENSE-LuaSec.txt"
+          cp openssl-3.5.10/LICENSE.txt "$package/LICENSE-OpenSSL.txt"
+
+          cat > "$package/README-INSTALL.txt" <<'EOF'
+          LuaSec 1.3.2 for LuaBinaries 5.5.0 Win64 DLLw6 (MSVCRT).
+          OpenSSL 3.5.10 statically linked.
+          Requires LuaSocket 3.x. No separate OpenSSL DLLs required.
+          EOF
 
           mkdir -p dist
 
