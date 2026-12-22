@@ -1,0 +1,275 @@
+
+name: Build LuaSec 1.3.2 for LuaBinaries 5.5 x64
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+  release:
+    types:
+      - published
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build LuaSec for Windows x64
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            perl \
+            lua5.4 \
+            make \
+            curl \
+            unzip \
+            zip \
+            file \
+            tar
+
+      - name: Download LLVM-MinGW MSVCRT toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          archive="llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64.tar.xz"
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/${archive}"
+
+          curl --fail --location --retry 5 --retry-all-errors \
+            "$url" --output "$archive"
+
+          echo "3977993456c53a4347f444c103d84db2dc05a83e358c3a30816601ed1ad6a9a7  ${archive}" \
+            | sha256sum --check
+
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$archive" \
+            --directory "$RUNNER_TEMP/llvm-mingw" \
+            --strip-components=1
+
+          echo "$RUNNER_TEMP/llvm-mingw/bin" >> "$GITHUB_PATH"
+          echo "LLVM_MINGW_BIN=$RUNNER_TEMP/llvm-mingw/bin" >> "$GITHUB_ENV"
+
+      - name: Download LuaBinaries 5.5.0 Win64 DLLw6 SDK
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          url="https://sourceforge.net/projects/luabinaries/files/5.5.0/Windows%20Libraries/Dynamic/lua-5.5.0_Win64_dllw6_lib.zip/download"
+
+          curl --fail --location --retry 5 --retry-all-errors \
+            "$url" --output lua55-sdk.zip
+
+          echo "b294a30a2f540363d6b81705de5c9b4f6bcfd0babbe2686ebd0175650b37dbac  lua55-sdk.zip" \
+            | sha256sum --check
+
+          mkdir -p lua55-sdk
+          unzip -q lua55-sdk.zip -d lua55-sdk
+
+          lua_header="$(find lua55-sdk -type f -iname lua.h -print -quit)"
+          lua_dll="$(find lua55-sdk -type f -iname lua55.dll -print -quit)"
+          lua_lib="$(find lua55-sdk -type f \
+            \( -iname liblua55.a -o -iname liblua55.dll.a -o -iname lua55.dll.a \) \
+            -print -quit)"
+
+          test -n "$lua_header"
+          test -n "$lua_dll"
+          test -n "$lua_lib"
+
+          echo "LUA55_INCLUDE=$GITHUB_WORKSPACE/$(dirname "$lua_header")" >> "$GITHUB_ENV"
+          echo "LUA55_DLL=$GITHUB_WORKSPACE/$lua_dll" >> "$GITHUB_ENV"
+          echo "LUA55_LIB=$GITHUB_WORKSPACE/$lua_lib" >> "$GITHUB_ENV"
+
+      - name: Download and build OpenSSL 3.5.10
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          version="3.5.10"
+          archive="openssl-${version}.tar.gz"
+          base="https://github.com/openssl/openssl/releases/download/openssl-${version}"
+
+          curl --fail --location --retry 5 --retry-all-errors \
+            "$base/$archive" --output "$archive"
+
+          curl --fail --location --retry 5 --retry-all-errors \
+            "$base/$archive.sha256" --output "$archive.sha256"
+
+          hash="$(grep -Eo '[[:xdigit:]]{64}' "$archive.sha256" | head -n 1)"
+          test -n "$hash"
+          printf '%s  %s\n' "$hash" "$archive" | sha256sum --check
+
+          tar -xzf "$archive"
+
+          export OPENSSL_PREFIX="$GITHUB_WORKSPACE/openssl-prefix"
+          export CC="$LLVM_MINGW_BIN/x86_64-w64-mingw32-clang"
+          export AR="$LLVM_MINGW_BIN/llvm-ar"
+          export RANLIB="$LLVM_MINGW_BIN/llvm-ranlib"
+          export NM="$LLVM_MINGW_BIN/llvm-nm"
+
+          cd "openssl-${version}"
+
+          ./Configure mingw64 \
+            no-shared \
+            no-tests \
+            no-asm \
+            no-apps \
+            --prefix="$OPENSSL_PREFIX" \
+            --openssldir="$OPENSSL_PREFIX/ssl" \
+            --libdir=lib
+
+          make -j2 build_libs
+          make install_dev
+
+          test -f "$OPENSSL_PREFIX/include/openssl/ssl.h"
+          test -f "$OPENSSL_PREFIX/lib/libssl.a"
+          test -f "$OPENSSL_PREFIX/lib/libcrypto.a"
+
+          echo "OPENSSL_PREFIX=$OPENSSL_PREFIX" >> "$GITHUB_ENV"
+
+      - name: Build LuaSec 1.3.2
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          git clone --depth 1 --branch v1.3.2 \
+            https://github.com/lunarmodules/luasec.git luasec-src
+
+          compiler="$LLVM_MINGW_BIN/x86_64-w64-mingw32-clang"
+
+          test -x "$compiler"
+          test -f "$LUA55_LIB"
+          test -f "$OPENSSL_PREFIX/lib/libssl.a"
+
+          lua5.4 luasec-src/src/options.lua \
+            -g "$OPENSSL_PREFIX/include/openssl/ssl.h" \
+            3.5.10 > "$RUNNER_TEMP/options.c"
+
+          test -s "$RUNNER_TEMP/options.c"
+
+          package="$GITHUB_WORKSPACE/package"
+
+          mkdir -p \
+            "$package/lib/lua/5.5" \
+            "$package/share/lua/5.5/ssl"
+
+          "$compiler" \
+            -O2 \
+            -shared \
+            -Wl,--no-undefined \
+            -o "$package/lib/lua/5.5/ssl.dll" \
+            -I"$LUA55_INCLUDE" \
+            -I"$OPENSSL_PREFIX/include" \
+            -I"luasec-src/src" \
+            -I"luasec-src/src/luasocket" \
+            -DWIN32 \
+            -DNDEBUG \
+            -D_WINDOWS \
+            -D_USRDLL \
+            -DLSEC_EXPORTS \
+            -DWITH_LUASOCKET \
+            -DLUASOCKET_DEBUG \
+            -DLUASEC_INET_NTOP \
+            -DWINVER=0x0601 \
+            -D_WIN32_WINNT=0x0601 \
+            -DNTDDI_VERSION=0x06010000 \
+            -DOPENSSL_API_COMPAT=0x10101000L \
+            "$RUNNER_TEMP/options.c" \
+            luasec-src/src/config.c \
+            luasec-src/src/context.c \
+            luasec-src/src/ec.c \
+            luasec-src/src/ssl.c \
+            luasec-src/src/x509.c \
+            luasec-src/src/luasocket/buffer.c \
+            luasec-src/src/luasocket/io.c \
+            luasec-src/src/luasocket/timeout.c \
+            luasec-src/src/luasocket/wsocket.c \
+            "$LUA55_LIB" \
+            "$OPENSSL_PREFIX/lib/libssl.a" \
+            "$OPENSSL_PREFIX/lib/libcrypto.a" \
+            -lws2_32 \
+            -lgdi32 \
+            -lcrypt32 \
+            -ladvapi32 \
+            -lbcrypt
+
+          cp luasec-src/src/ssl.lua \
+            "$package/share/lua/5.5/ssl.lua"
+
+          cp luasec-src/src/https.lua \
+            "$package/share/lua/5.5/ssl/https.lua"
+
+          cp luasec-src/LICENSE "$package/LICENSE-LuaSec.txt"
+          cp openssl-3.5.10/LICENSE.txt "$package/LICENSE-OpenSSL.txt"
+
+          cat > "$package/README-INSTALL.txt" <<'EOF'
+          LuaSec 1.3.2 for LuaBinaries 5.5.0 Win64 DLLw6 (MSVCRT).
+          OpenSSL 3.5.10 statically linked.
+          Requires LuaSocket 3.x. No separate OpenSSL DLLs required.
+          EOF
+
+          dll="$package/lib/lua/5.5/ssl.dll"
+
+          file "$dll"
+
+          "$LLVM_MINGW_BIN/llvm-objdump" -p "$dll" \
+            > "$RUNNER_TEMP/ssl-pe.txt"
+
+          for symbol in \
+            luaopen_ssl_core \
+            luaopen_ssl_context \
+            luaopen_ssl_x509 \
+            luaopen_ssl_config
+          do
+            grep -q "$symbol" "$RUNNER_TEMP/ssl-pe.txt"
+          done
+
+          grep -qi 'lua55.dll' "$RUNNER_TEMP/ssl-pe.txt"
+
+          if grep -Eqi 'DLL Name: lib(ssl|crypto).*\.dll' \
+            "$RUNNER_TEMP/ssl-pe.txt"; then
+            echo "Unexpected OpenSSL DLL dependency"
+            exit 1
+          fi
+
+          mkdir -p dist
+
+          (
+            cd "$package"
+            zip -qr \
+              "$GITHUB_WORKSPACE/dist/luasec-1.3.2-lua5.5.0-win64-msvcrt.zip" .
+          )
+
+          (
+            cd dist
+            sha256sum *.zip > SHA256SUMS.txt
+          )
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luasec-1.3.2-lua5.5.0-win64-msvcrt
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload binaries to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            dist/*.zip \
+            dist/SHA256SUMS.txt \
+            --clobber
